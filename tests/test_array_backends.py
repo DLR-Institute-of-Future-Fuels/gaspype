@@ -292,7 +292,8 @@ def test_jax_equilibrium_transformations():
 
     # Derivative of the composition with respect to the temperature
     t0, dt = 900.5, 1e-3
-    finite_difference = (equilibrium_composition(t0 + dt) - equilibrium_composition(t0 - dt)) / (2 * dt)
+    # pytest.approx requires a NumPy array as reference, it fails on the .flat property of JAX arrays
+    finite_difference = np.asarray(equilibrium_composition(t0 + dt) - equilibrium_composition(t0 - dt)) / (2 * dt)
     for jacobian in [jax.jacrev(equilibrium_composition), jax.jit(jax.jacfwd(equilibrium_composition)),
                      jax.jacrev(jax.jit(equilibrium_composition)), jax.jit(jax.jacrev(equilibrium_composition))]:
         assert np.asarray(jacobian(jnp.asarray(t0))) == pytest.approx(finite_difference, rel=1e-6, abs=1e-12)
