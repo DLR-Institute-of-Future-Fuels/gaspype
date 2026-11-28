@@ -1,7 +1,7 @@
 # Gaspype
 Gaspype is a performant Python library for thermodynamic calculations like equilibrium
 reactions for several hundred gas species and their mixtures - written in Python/NumPy,
-with GPU support with JAX.
+with GPU support with JAX or PyTorch.
 
 It is designed to address the needs of researchers and engineers working in chemical
 engineering, combustion analysis, and energy systems. Thermodynamic calculations,
@@ -26,16 +26,16 @@ Python. Its open-source nature and minimal dependencies make it an accessible an
 powerful tool for researchers in chemistry, chemical engineering, energy systems,
 and electrochemistry.
 
-Besides NumPy, [JAX](https://docs.jax.dev) can be selected as array backend. This
-allows running calculations on a GPU, compiling them just-in-time and differentiating
-them automatically.
+Besides NumPy, [JAX](https://docs.jax.dev) or [PyTorch](https://pytorch.org) can be
+selected as array backend. This allows running calculations on a GPU, compiling them
+just-in-time and differentiating them automatically.
 
 ## Key Features
 - Pure Python implementation with NumPy vectorization for high performance
 - Immutable types and comprehensive type hints for reliability
 - Intuitive, Pythonic API for both rapid prototyping and complex multidimensional models
 - Ready for Jupyter Notebook and educational use
-- Optional JAX backend for GPU support, just-in-time compilation and automatic differentiation
+- Optional JAX and PyTorch backends for GPU support, just-in-time compilation and automatic differentiation
 - Ships with a comprehensive NASA9-based species database (500+ species with NASA9-polynomials)
 - Supports electrochemical calculations including Nernst potentials and cell voltages
 - Optimized binary database format for fast species lookup and minimal memory usage
@@ -51,13 +51,17 @@ Installation with conda:
 conda install conda-forge::gaspype
 ```
 
-NumPy is the only required dependency. For the optional JAX backend install
-Gaspype together with JAX:
+NumPy is the only required dependency. For the optional JAX or PyTorch backend install
+Gaspype together with:
 ``` bash
 pip install gaspype[jax]
 ```
-This installs the CPU version of JAX. For running calculations on a GPU follow the
-[JAX installation guide](https://docs.jax.dev/en/latest/installation.html).
+or
+``` bash
+pip install gaspype[torch]
+```
+For running calculations on a GPU follow the
+[JAX installation guide](https://docs.jax.dev/en/latest/installation.html) or [PyTorch installation guide](https://pytorch.org/get-started/locally/) respectivly.
 
 ## Getting started
 Gaspype provides two main classes: ```fluid``` and ```elements```.
@@ -268,11 +272,11 @@ N2               72.37 %
 The temperature range of the ```fluid_system``` (```t_min``` and ```t_max```) must
 cover the equilibrium temperature, otherwise the result is ```nan```.
 
-## JAX backend
-The array library is selected per ```fluid_system``` with the ```backend``` argument.
-All ```fluid``` and ```elements``` objects based on it use JAX for their arrays
-and calculations and return JAX arrays. Arguments can still be provided as
-floats or NumPy arrays:
+## JAX and PyTorch backends
+The array library is selected per ```fluid_system``` with the ```backend``` argument
+(```'jax'``` or ```'torch'```). All ```fluid``` and
+```elements``` objects based on it use this library for their arrays and calculations
+and return its arrays. Arguments can still be provided as floats or NumPy arrays:
 
 ``` py
 import gaspype as gp
@@ -294,49 +298,51 @@ Array([0.23909379, 0.2261439 , 0.21452473, 0.20404119, 0.19453454],      dtype=f
 JAX calculates by default with single precision (float32). Gaspype works with
 single precision as well, but with reduced accuracy for example for trace species
 in an equilibrium. Double precision is enabled as shown above
-with ```jax_enable_x64```.
+with ```jax_enable_x64```. The PyTorch backend always calculates with double
+precision (float64) and converts the arguments accordingly.
 
 A device can be selected with the ```device``` argument, either as string
-like ```'cpu'```, ```'gpu'``` or ```'gpu:1'``` or as JAX device object:
+like ```'cpu'```, ```'gpu'``` or ```'gpu:1'``` (PyTorch also accepts its own
+strings like ```'cuda:1'``` or ```'mps'```) or as device object of the backend.
 
-``` py
-fs_gpu = gp.fluid_system('CH4, H2O, H2, CO, CO2', backend='jax', device='gpu')
-```
-
-Gaspype functions can be used in JAX transformations like ```jax.jit```
-and ```jax.vmap```:
+Gaspype functions can be compiled, vectorized and differentiated automatically
+by the transformations of the backend: ```jax.jit```, ```jax.vmap```, ```jax.grad```
+etc. for JAX and autograd, ```torch.compile``` and ```torch.func``` for PyTorch.
+For example the change of the equilibrium composition with the temperature
+by JAX:
 
 ``` py
 @jax.jit
 def h2_fraction(t):
     return gp.equilibrium(fl, t, p=1e5).get_x('H2')
 
-h2_fraction(t_range)
-```
-```
-Array([0.53103609, 0.59349886, 0.62796147, 0.63916901, 0.63958296],      dtype=float64)
-```
-
-They can be differentiated automatically as well, for example to get the change
-of the equilibrium composition with the temperature:
-
-``` py
 jax.jacfwd(h2_fraction)(1000.5)
 ```
 ```
 Array(0.00019654, dtype=float64)
 ```
 
-Notes on the JAX backend:
-- A ```fluid_system``` created automatically by an operation between two objects
-  inherits the backend and device of the first operand. Objects created without
-  a ```fluid_system``` use NumPy, therefore it is recommended to provide
-  the ```fluid_system``` explicitly when using JAX.
-- Derivatives of equilibrium calculations are calculated by implicit
-  differentiation of the converged solution. They are available in forward
-  (```jax.jacfwd```, ```jax.jvp```) and reverse mode (```jax.grad```, ```jax.jacrev```),
-  also in combination with ```jax.jit``` and ```jax.vmap```.
+And by PyTorch, vectorized for all temperatures of ```t_range```:
 
+``` py
+import torch
+
+fl_torch = gp.fluid({'CH4': 1, 'H2O': 2}, gp.fluid_system('CH4, H2O, H2, CO, CO2', backend='torch'))
+
+def h2_fraction_torch(t):
+    return gp.equilibrium(fl_torch, t, p=1e5).get_x('H2')
+
+torch.func.vmap(torch.func.grad(h2_fraction_torch))(torch.asarray(t_range))
+```
+```
+tensor([ 1.4905e-03,  9.7853e-04,  4.1745e-04,  7.8299e-05, -3.6949e-05],
+       dtype=torch.float64)
+```
+
+A ```fluid_system``` created automatically by an operation between two objects
+inherits the backend and device of the first operand. Objects created without
+a ```fluid_system``` use NumPy, therefore it is recommended to provide
+the ```fluid_system``` explicitly.
 
 ## Developer Guide
 Contributions are welcome, please open an issue or submit a pull request on GitHub.
