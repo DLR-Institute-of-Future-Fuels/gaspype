@@ -5,7 +5,7 @@ from types import ModuleType
 from math import ceil
 import operator
 from ._numerics import null_space
-from ._backend import get_backend, as_float_array
+from ._backend import get_backend, as_float_array, as_index_array, take_rows, to_numpy
 from gaspype._phys_data import atomic_weights, db_reader, SpeciesData
 import re
 import pkgutil
@@ -373,7 +373,7 @@ class fluid:
 
             comp_array = fs._asarray(species_composition)
             if shape is not None:
-                comp_array = comp_array * np.ones((*shape, len(fs.species)))
+                comp_array = comp_array * fs._asarray(np.ones((*shape, len(fs.species))))
 
         else:
             assert shape is None, 'specify shape by the shape of the composition array.'
@@ -382,10 +382,10 @@ class fluid:
 
         self.array_composition: FloatArray = comp_array
         self.total: FloatArray | float = np.sum(self.array_composition, axis=-1)
-        self.array_fractions: FloatArray = self.array_composition / (np.expand_dims(self.total, -1) + epsy)
+        self.array_fractions: FloatArray = self.array_composition / (self.total[..., None] + epsy)
         self.shape: Shape = self.array_composition.shape[:-1]
         self.fs = fs
-        self.array_elemental_composition: FloatArray = np.dot(self.array_composition, fs.array_species_elements)
+        self.array_elemental_composition: FloatArray = self.array_composition @ fs.array_species_elements
         self.species = fs.species
         self.elements = fs.elements
 
@@ -453,7 +453,7 @@ class fluid:
         x = self.array_fractions
         s = self.fs.get_species_s(t)
 
-        return np.sum(x * (s - R * np.log(np.expand_dims(p / p0, -1) * x + epsy)), axis=-1)  # type: ignore[no-any-return]
+        return np.sum(x * (s - R * np.log((self.fs._asarray(p) / p0)[..., None] * x + epsy)), axis=-1)  # type: ignore[no-any-return]
 
     def get_S(self, t: float | FloatArray, p: float | FloatArray) -> FloatArray | float:
         """Get absolute entropy of the fluid at the given temperature and pressure
@@ -470,7 +470,7 @@ class fluid:
         n = self.array_composition
         s = self.fs.get_species_s(t)
 
-        return np.sum(n * (s - R * np.log(np.expand_dims(p / p0, -1) * x + epsy)), axis=-1)  # type: ignore[no-any-return]
+        return np.sum(n * (s - R * np.log((self.fs._asarray(p) / p0)[..., None] * x + epsy)), axis=-1)  # type: ignore[no-any-return]
 
     def get_cp(self, t: float | FloatArray) -> FloatArray | float:
         """Get molar heat capacity at constant pressure
@@ -501,7 +501,7 @@ class fluid:
         x = self.array_fractions
         grt = self.fs.get_species_g_rt(t)
 
-        return R * t * np.sum(x * (grt + np.log(np.expand_dims(p / p0, -1) * x + epsy)), axis=-1)  # type: ignore[no-any-return]
+        return R * self.fs._asarray(t) * np.sum(x * (grt + np.log((self.fs._asarray(p) / p0)[..., None] * x + epsy)), axis=-1)  # type: ignore[no-any-return]
 
     def get_G(self, t: float | FloatArray, p: float | FloatArray) -> FloatArray | float:
         """Get absolute gibbs free energy (H - TS)
@@ -520,7 +520,7 @@ class fluid:
         n = self.array_composition
         grt = self.fs.get_species_g_rt(t)
 
-        return R * t * np.sum(n * (grt + np.log(np.expand_dims(p / p0, -1) * x + epsy)), axis=-1)  # type: ignore[no-any-return]
+        return R * self.fs._asarray(t) * np.sum(n * (grt + np.log((self.fs._asarray(p) / p0)[..., None] * x + epsy)), axis=-1)  # type: ignore[no-any-return]
 
     def get_g_rt(self, t: float | FloatArray, p: float | FloatArray) -> FloatArray | float:
         """Get specific gibbs free energy divided by RT: g/R/T == (h/T-s)/R
@@ -538,7 +538,7 @@ class fluid:
         x = self.array_fractions
         grt = self.fs.get_species_g_rt(t)
 
-        return np.sum(x * (grt + np.log(np.expand_dims(p / p0, -1) * x + epsy)), axis=-1)  # type: ignore[no-any-return]
+        return np.sum(x * (grt + np.log((self.fs._asarray(p) / p0)[..., None] * x + epsy)), axis=-1)  # type: ignore[no-any-return]
 
     def get_v(self, t: float | FloatArray, p: float | FloatArray) -> FloatArray | float:
         """Get Absolute fluid volume
@@ -552,7 +552,7 @@ class fluid:
         Returns:
             Volume of the fluid in m³
         """
-        return R / p * t * self.total
+        return R / self.fs._asarray(p) * self.fs._asarray(t) * self.total  # type: ignore[no-any-return]
 
     def get_vm(self, t: float | FloatArray, p: float | FloatArray) -> FloatArray | float:
         """Get molar fluid volume
@@ -566,8 +566,7 @@ class fluid:
         Returns:
             Molar volume of the fluid in m³/mol
         """
-        np = self.fs.np
-        return np.multiply(R / p, t)  # type: ignore[no-any-return]
+        return R / self.fs._asarray(p) * self.fs._asarray(t)  # type: ignore[no-any-return]
 
     def get_mass(self) -> FloatArray | float:
         """Get Absolute fluid mass
@@ -600,7 +599,7 @@ class fluid:
             Density of the fluid in kg/m³
         """
         np = self.fs.np
-        return np.sum(self.array_fractions * self.fs.array_molar_mass, axis=-1) / (R * t) * p  # type: ignore[no-any-return]
+        return np.sum(self.array_fractions * self.fs.array_molar_mass, axis=-1) / (R * self.fs._asarray(t)) * self.fs._asarray(p)  # type: ignore[no-any-return]
 
     def get_x(self, species: str | list[str] | None = None) -> FloatArray:
         """Get molar fractions of fluid species
@@ -653,18 +652,15 @@ class fluid:
         return array_operation(self, other, operator.sub)
 
     def __truediv__(self, other: int | float | NDArray[Any]) -> 'fluid':
-        np = self.fs.np
-        k = other if isinstance(other, (int, float)) else np.expand_dims(other, -1)
+        k = other if isinstance(other, (int, float)) else self.fs._asarray(other)[..., None]
         return self.__class__(self.array_composition / k, self.fs)
 
     def __mul__(self, other: int | float | NDArray[Any]) -> 'fluid':
-        np = self.fs.np
-        k = other if isinstance(other, (int, float)) else np.expand_dims(other, -1)
+        k = other if isinstance(other, (int, float)) else self.fs._asarray(other)[..., None]
         return self.__class__(self.array_composition * k, self.fs)
 
     def __rmul__(self, other: int | float | NDArray[Any]) -> 'fluid':
-        np = self.fs.np
-        k = other if isinstance(other, (int, float)) else np.expand_dims(other, -1)
+        k = other if isinstance(other, (int, float)) else self.fs._asarray(other)[..., None]
         return self.__class__(self.array_composition * k, self.fs)
 
     def __neg__(self) -> 'fluid':
@@ -752,7 +748,7 @@ class elements:
             self.array_elemental_composition = fs._asarray([composition[s] if s in composition.keys() else 0 for s in fs.elements])
 
             if shape is not None:
-                self.array_elemental_composition = self.array_elemental_composition * fs.np.ones((*shape, len(fs.elements)))
+                self.array_elemental_composition = self.array_elemental_composition * fs._asarray(fs.np.ones((*shape, len(fs.elements))))
 
         elif not isinstance(composition, fluid):
             assert shape is None, 'specify shape by the shape of the composition array.'
@@ -810,25 +806,22 @@ class elements:
         return array_operation(self, other, operator.sub)
 
     def __truediv__(self, other: int | float | FloatArray) -> 'elements':
-        np = self.fs.np
-        k = other if isinstance(other, (int, float)) else np.expand_dims(other, -1)
+        k = other if isinstance(other, (int, float)) else self.fs._asarray(other)[..., None]
         return self.__class__(self.array_elemental_composition / k, self.fs)
 
     def __mul__(self, other: int | float | FloatArray) -> 'elements':
-        np = self.fs.np
-        k = other if isinstance(other, (int, float)) else np.expand_dims(other, -1)
+        k = other if isinstance(other, (int, float)) else self.fs._asarray(other)[..., None]
         return self.__class__(self.array_elemental_composition * k, self.fs)
 
     def __rmul__(self, other: int | float | FloatArray) -> 'elements':
-        np = self.fs.np
-        k = other if isinstance(other, (int, float)) else np.expand_dims(other, -1)
+        k = other if isinstance(other, (int, float)) else self.fs._asarray(other)[..., None]
         return self.__class__(self.array_elemental_composition * k, self.fs)
 
     def __neg__(self) -> 'elements':
         return self.__class__(-self.array_elemental_composition, self.fs)
 
     def __array__(self) -> FloatArray:
-        return np.asarray(self.array_elemental_composition)
+        return to_numpy(self.array_elemental_composition)  # type: ignore[no-any-return]
 
     @overload
     def __getitem__(self, key: str) -> FloatArray:
@@ -864,7 +857,7 @@ class elements:
 
 
 def lookup(prop_array: FloatArray,
-           temperature: FloatArray | float,
+           temperature: FloatArray,
            t_offset: float,
            np: Any = np) -> FloatArray:
     """linear interpolates values from the given prop_array
@@ -878,13 +871,13 @@ def lookup(prop_array: FloatArray,
     Returns:
         Interpolates values based on given temperature
     """
-    t = np.asarray(temperature) - t_offset
-    t_lim = np.minimum(np.maximum(0, t), prop_array.shape[0] - 2)
+    t = temperature - t_offset
+    t_lim = np.clip(t, 0, prop_array.shape[0] - 2)
 
-    f = np.expand_dims(t - np.floor(t_lim), axis=-1)
+    f = (t - np.floor(t_lim))[..., None]
 
-    ti1 = t_lim.astype(int)
-    return f * prop_array[ti1 + 1, :] + (1 - f) * prop_array[ti1, :]  # type: ignore[no-any-return]
+    ti1 = as_index_array(t_lim, np)
+    return f * take_rows(prop_array, ti1 + 1, np) + (1 - f) * take_rows(prop_array, ti1, np)  # type: ignore[no-any-return]
 
 
 def cubic_coefficients(prop_array: FloatArray, slope_array: FloatArray) -> FloatArray:
@@ -914,7 +907,7 @@ def cubic_coefficients(prop_array: FloatArray, slope_array: FloatArray) -> Float
 
 
 def lookup_cubic(coefficients: FloatArray,
-                 temperature: FloatArray | float,
+                 temperature: FloatArray,
                  t_offset: float,
                  np: Any = np) -> FloatArray:
     """Cubic interpolation of values with coefficients from cubic_coefficients
@@ -929,15 +922,15 @@ def lookup_cubic(coefficients: FloatArray,
     Returns:
         Interpolates values based on given temperature
     """
-    t = np.asarray(temperature) - t_offset
-    i = np.minimum(np.maximum(np.floor(t) + 1, 0), coefficients.shape[0] - 1).astype(int)
-    f = np.expand_dims(t + 1 - i, axis=-1)
+    t = temperature - t_offset
+    i = as_index_array(np.clip(np.floor(t) + 1, 0, coefficients.shape[0] - 1), np)
+    f = (t + 1 - i)[..., None]
 
-    c = coefficients[i]
+    c = take_rows(coefficients, i, np)
     return c[..., 0, :] + f * (c[..., 1, :] + f * (c[..., 2, :] + f * c[..., 3, :]))  # type: ignore[no-any-return]
 
 
-def reorder_array(arr: FloatArray, old_index: list[str], new_index: list[str], np: Any = np) -> FloatArray:
+def reorder_array(arr: FloatArray, old_index: list[str], new_index: list[str], np: Any) -> FloatArray:
     """Reorder the last dimension of an array according to a provided list of species
     names in the old oder and a list in the new order.
 
@@ -995,17 +988,17 @@ def array_operation(self: elements | fluid, other: elements | fluid, func: Calla
             return fluid(func(self.array_composition, other.array_composition), self.fs)
     elif set(self.fs.species) >= set(other.fs.species):
         if isinstance(self, elements) or isinstance(other, elements):
-            el_array = reorder_array(other.array_elemental_composition, other.fs.elements, self.fs.elements)
+            el_array = reorder_array(other.array_elemental_composition, other.fs.elements, self.fs.elements, self.fs.np)
             return elements(func(self.array_elemental_composition, el_array), self.fs)
         else:
-            el_array = reorder_array(other.array_composition, other.fs.species, self.fs.species)
+            el_array = reorder_array(other.array_composition, other.fs.species, self.fs.species, self.fs.np)
             return fluid(func(self.array_composition, el_array), self.fs)
     elif set(self.fs.species) < set(other.fs.species):
         if isinstance(self, elements) or isinstance(other, elements):
-            el_array = reorder_array(self.array_elemental_composition, self.fs.elements, other.fs.elements)
+            el_array = reorder_array(self.array_elemental_composition, self.fs.elements, other.fs.elements, other.fs.np)
             return elements(func(el_array, other.array_elemental_composition), other.fs)
         else:
-            el_array = reorder_array(self.array_composition, self.fs.species, other.fs.species)
+            el_array = reorder_array(self.array_composition, self.fs.species, other.fs.species, other.fs.np)
             return fluid(func(el_array, other.array_composition), other.fs)
     else:
         new_fs = fluid_system(sorted(list(set(self.fs.species) | set(other.fs.species))),
