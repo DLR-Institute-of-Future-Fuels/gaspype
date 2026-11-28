@@ -269,6 +269,14 @@ def test_jax_transformations():
 
     assert is_same(jax.jit(get_h_mix)(t_jax), (ref + gp.fluid({'Ar': 1})).get_h(t))
 
+    # Operations on traced fluids and elements of a fluid system with a subset of the species
+    sub_ref = gp.fluid({'N2': 0.3, 'H2': 1.0}, gp.fluid_system('N2, H2'))
+    sub = gp.fluid({'N2': 0.3, 'H2': 1.0}, gp.fluid_system('N2, H2', backend='jax'))
+    for func in [lambda k: fl + sub * k, lambda k: sub * k + fl,
+                 lambda k: gp.elements(fl) + sub * k, lambda k: sub * k + gp.elements(fl)]:
+        res = jax.jit(lambda k: func(k).array_elemental_composition)(2.0)
+        assert is_same(res, (ref + sub_ref * 2.0).array_elemental_composition)
+
 
 def test_jax_equilibrium_transformations():
     reference = gp.equilibrium(gp.fluid(composition[0], fs), t, p).array_composition
@@ -284,7 +292,8 @@ def test_jax_equilibrium_transformations():
 
     # Derivative of the composition with respect to the temperature
     t0, dt = 900.5, 1e-3
-    finite_difference = (equilibrium_composition(t0 + dt) - equilibrium_composition(t0 - dt)) / (2 * dt)
+    # pytest.approx requires a NumPy array as reference, it fails on the .flat property of JAX arrays
+    finite_difference = np.asarray(equilibrium_composition(t0 + dt) - equilibrium_composition(t0 - dt)) / (2 * dt)
     for jacobian in [jax.jacrev(equilibrium_composition), jax.jit(jax.jacfwd(equilibrium_composition)),
                      jax.jacrev(jax.jit(equilibrium_composition)), jax.jit(jax.jacrev(equilibrium_composition))]:
         assert np.asarray(jacobian(jnp.asarray(t0))) == pytest.approx(finite_difference, rel=1e-6, abs=1e-12)

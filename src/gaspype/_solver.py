@@ -1,4 +1,8 @@
+# Annotations are not evaluated, since torch.compile can not trace the
+# evaluation of the annotations of the nested functions (Python >= 3.14)
+from __future__ import annotations
 from typing import Literal, Any, TYPE_CHECKING
+import math
 import numpy as np
 from ._main import elements, fluid, fluid_system
 from .typing import NDFloat, FloatArray
@@ -127,7 +131,7 @@ def equilibrium_eq(fs: fluid_system, element_composition: FloatArray,
     species_elements = fs.array_species_elements  # (n_species, n_elements)
     a_sum = np.sum(a, axis=1)
 
-    el_max = np.max(element_composition, axis=-1, keepdims=True)
+    el_max = np.amax(element_composition, axis=-1, keepdims=True)
     element_norm = element_composition / el_max
     element_norm_log = np.log(element_norm + epsy)
 
@@ -138,7 +142,7 @@ def equilibrium_eq(fs: fluid_system, element_composition: FloatArray,
     bp = b - a_sum * np.log(p / p0)[..., None]
 
     # Calculating the maximum possible amount for each species based on the elements
-    species_max = np.min((element_norm[..., None, :] + epsy) / (species_elements + epsy), axis=-1)
+    species_max = np.amin((element_norm[..., None, :] + epsy) / (species_elements + epsy), axis=-1)
     species_max_log = np.log(species_max + epsy)
 
     def residuals(logn: FloatArray) -> tuple[FloatArray, FloatArray]:
@@ -204,7 +208,7 @@ def equilibrium(f: fluid | elements, t: float | FloatArray, p: float | FloatArra
             # Least squares solution of: species_elements.T @ composition = elemental_composition
             # TODO: the constant pinv(species_elements) can be precomputed for each fs.
             np = f.fs.np
-            composition = np.dot(f.array_elemental_composition, np.linalg.pinv(f.fs.array_species_elements))
+            composition = f.array_elemental_composition @ np.linalg.pinv(f.fs.array_species_elements)
             return fluid(composition, f.fs)
 
     composition = _equilibrium_solver(f.fs, f.array_elemental_composition, t, p)
@@ -246,13 +250,13 @@ def equilibrium_eq_hp(fs: fluid_system, element_composition: FloatArray, h: floa
     species_elements = fs.array_species_elements  # (n_species, n_elements)
     a_sum = np.sum(a, axis=1)
 
-    el_max = np.max(element_composition, axis=-1, keepdims=True)
+    el_max = np.amax(element_composition, axis=-1, keepdims=True)
     element_norm = element_composition / el_max
     element_norm_log = np.log(element_norm + epsy)
     log_p = np.log(p / p0)
 
     # Calculating the maximum possible amount for each species based on the elements
-    species_max = np.min((element_norm[..., None, :] + epsy) / (species_elements + epsy), axis=-1)
+    species_max = np.amin((element_norm[..., None, :] + epsy) / (species_elements + epsy), axis=-1)
     species_max_log = np.log(species_max + epsy)
 
     # The enthalpy of a composition is only meaningful if it satisfies the elemental balance,
@@ -312,11 +316,11 @@ def equilibrium_eq_hp(fs: fluid_system, element_composition: FloatArray, h: floa
         converged = np.all(np.linalg.norm(rF, axis=-1) < tol)
 
         # The Newton step is damped to limit the temperature step to 20 %
-        delta = delta * np.minimum(1, 0.2 / (np.abs(delta[..., -1:]) + epsy))
+        delta = delta * np.clip(0.2 / (np.abs(delta[..., -1:]) + epsy), None, 1)
 
         # The temperature is limited to the range of the fluid system
         logn = np.minimum(x[..., :-1] + delta[..., :-1], species_max_log + 1)
-        log_t = np.clip(x[..., -1] + delta[..., -1], np.log(t_min), np.log(t_max))
+        log_t = np.clip(x[..., -1] + delta[..., -1], math.log(t_min), math.log(t_max))
         return np.concatenate([logn, log_t[..., None]], axis=-1), converged
 
     x: FloatArray = find_root(lambda x: residuals(x)[0], newton_step,
@@ -354,7 +358,7 @@ def _temperature_from_enthalpy(fs: fluid_system, composition: FloatArray, h: Flo
         r = resid(log_t)
         dr = (np.sum(composition * fs.get_species_cp(t), axis=-1) * t / rt_scale)[..., None]
         converged = np.all(np.abs(r) < tol)
-        log_t = np.clip(log_t - np.clip(r / dr, -0.2, 0.2), np.log(t_min), np.log(t_max))
+        log_t = np.clip(log_t - np.clip(r / dr, -0.2, 0.2), math.log(t_min), math.log(t_max))
         return log_t, converged
 
     log_t: FloatArray = find_root(resid, newton_step, np.log(t_start)[..., None], 60, np)
