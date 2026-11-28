@@ -269,6 +269,14 @@ def test_jax_transformations():
 
     assert is_same(jax.jit(get_h_mix)(t_jax), (ref + gp.fluid({'Ar': 1})).get_h(t))
 
+    # Operations on traced fluids and elements of a fluid system with a subset of the species
+    sub_ref = gp.fluid({'N2': 0.3, 'H2': 1.0}, gp.fluid_system('N2, H2'))
+    sub = gp.fluid({'N2': 0.3, 'H2': 1.0}, gp.fluid_system('N2, H2', backend='jax'))
+    for func in [lambda k: fl + sub * k, lambda k: sub * k + fl,
+                 lambda k: gp.elements(fl) + sub * k, lambda k: sub * k + gp.elements(fl)]:
+        res = jax.jit(lambda k: func(k).array_elemental_composition)(2.0)
+        assert is_same(res, (ref + sub_ref * 2.0).array_elemental_composition)
+
 
 def test_jax_equilibrium_transformations():
     reference = gp.equilibrium(gp.fluid(composition[0], fs), t, p).array_composition

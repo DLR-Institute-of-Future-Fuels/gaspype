@@ -35,10 +35,18 @@ jobs:
         if [ "${{ matrix.python-version }}" = "3.12" ] || [ "${{ matrix.python-version }}" = "3.13" ]; then
           python -m pip install -e .[jax]
         fi
+        if [ "${{ matrix.python-version }}" = "3.13" ]; then
+          # The CPU build of PyTorch is sufficient for the tests and much smaller
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+        fi
 
     - name: Check that JAX is available for the JAX tests
       if: ${{ matrix.python-version == '3.12' || matrix.python-version == '3.13' }}
       run: python -c "import jax; print(jax.__version__)"
+
+    - name: Check that PyTorch is available for the PyTorch tests
+      if: ${{ matrix.python-version == '3.13' }}
+      run: python -c "import torch; print(torch.__version__)"
 
     - name: Validate CITATION.cff
       if: ${{ matrix.python-version == '3.13' }}
