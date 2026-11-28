@@ -1,18 +1,21 @@
 from typing import Any, Callable
 from types import ModuleType
 import importlib
+import numpy
 
-_namespace_names = {'numpy': 'numpy', 'jax': 'jax.numpy'}
+_namespace_names = {'numpy': 'numpy', 'jax': 'jax.numpy', 'torch': 'torch', 'pytorch': 'torch'}
 
 
 def get_backend(backend: str | ModuleType = 'numpy', device: Any = None) -> tuple[Any, Any]:
     """Get the array namespace and the device for a backend
 
     Args:
-        backend: 'numpy', 'jax' or the module of a NumPy compatible
+        backend: 'numpy', 'jax', 'torch' or the module of a NumPy compatible
             array library (e.g. jax.numpy)
-        device: Optional device for the JAX backend: A JAX device or
-            a string like 'cpu', 'gpu' or 'gpu:1'
+        device: Optional device for the JAX or PyTorch backend: A device of
+            the backend or a string like 'cpu', 'gpu' or 'gpu:1'. For PyTorch
+            'gpu' is an alias for 'cuda', other PyTorch device strings
+            like 'cuda:1' or 'mps' are passed to torch.device.
 
     Returns:
         Tuple of array namespace and device
@@ -23,12 +26,17 @@ def get_backend(backend: str | ModuleType = 'numpy', device: Any = None) -> tupl
         namespace = backend
 
     if device is not None:
-        if not is_jax(namespace):
-            raise ValueError('A device can only be selected for the JAX backend')
-        if isinstance(device, str):
-            import jax
-            kind, _, index = device.partition(':')
-            device = jax.devices(kind)[int(index or 0)]
+        if is_jax(namespace):
+            if isinstance(device, str):
+                import jax
+                kind, _, index = device.partition(':')
+                device = jax.devices(kind)[int(index or 0)]
+        elif is_torch(namespace):
+            if isinstance(device, str) and device.partition(':')[0] == 'gpu':
+                device = 'cuda' + device[3:]
+            device = namespace.device(device)
+        else:
+            raise ValueError('A device can only be selected for the JAX or PyTorch backend')
 
     return namespace, device
 
@@ -38,23 +46,69 @@ def is_jax(namespace: Any) -> bool:
     return bool(namespace.__name__ == 'jax.numpy')
 
 
+def is_torch(namespace: Any) -> bool:
+    """Check if the array namespace is torch"""
+    return bool(namespace.__name__ == 'torch')
+
+
 def as_float_array(a: Any, namespace: Any, device: Any = None) -> Any:
     """Convert a scalar, list or array to a floating point array
 
     Args:
         a: Scalar, list or array
         namespace: Array namespace of the returned array
-        device: JAX device of the returned array or None for
+        device: Device of the returned array or None for
             keeping the device or using the default device
 
     Returns:
         Array of the namespace
     """
+    if is_torch(namespace):
+        return _as_float_tensor(a, namespace, device)
+
     arr = namespace.asarray(a)
     if device is not None:
         import jax
         arr = jax.device_put(arr, device)
     return arr if arr.dtype.kind == 'f' else arr.astype(float)
+
+
+def _as_float_tensor(a: Any, torch: Any, device: Any) -> Any:
+    """Variant of as_float_array for PyTorch: All values are converted to
+    float64, since the data of the species systems is float64 and the
+    default dtype of PyTorch (float32) would silently reduce the precision.
+    The conversion is differentiable, gradients of float32 tensors are kept."""
+    if isinstance(a, torch.Tensor):
+        return a.to(dtype=torch.float64, device=device)
+    return torch.asarray(a, dtype=torch.float64, device=device)
+
+
+def as_index_array(a: Any, namespace: Any) -> Any:
+    """Convert an array with integral values to an integer array for indexing"""
+    if is_torch(namespace):
+        return a.to(namespace.int64)
+    return a.astype(int)
+
+
+def take_rows(a: Any, indices: Any, namespace: Any) -> Any:
+    """Select rows (first axis) of an array by an integer array of indices
+
+    Returns:
+        Array with shape indices.shape + a.shape[1:]
+    """
+    if is_torch(namespace):
+        # Advanced indexing by tensors is not supported by torch.compile
+        # and vmap of grad, index_select is supported by both
+        return namespace.index_select(a, 0, indices.reshape(-1)).reshape(indices.shape + a.shape[1:])
+    return namespace.take(a, indices, axis=0)
+
+
+def to_numpy(a: Any) -> Any:
+    """Convert an array of any backend to a NumPy array"""
+    if hasattr(a, 'detach'):
+        # PyTorch tensors can be on a GPU and part of a computational graph
+        a = a.detach().cpu()
+    return numpy.asarray(a)
 
 
 def iterate(step: Callable[[Any], tuple[Any, Any]], x: Any, max_iterations: int, namespace: Any) -> Any:
@@ -73,6 +127,8 @@ def iterate(step: Callable[[Any], tuple[Any, Any]], x: Any, max_iterations: int,
     """
     if is_jax(namespace):
         return _iterate_jax(step, x, max_iterations)
+    if is_torch(namespace):
+        return _iterate_torch(step, x, max_iterations)
 
     for _ in range(max_iterations):
         x, converged = step(x)
@@ -89,7 +145,8 @@ def find_root(residuals: Callable[[Any], Any], step: Callable[[Any], tuple[Any, 
     batch are independent of each other. For traced JAX values (e.g. by jax.jit,
     jax.vmap or jax.grad) the derivatives of the root are defined by the implicit
     function theorem. They are therefore independent of the iterations and
-    available in forward and reverse mode.
+    available in forward and reverse mode. The same applies for PyTorch
+    (autograd and torch.func transforms).
 
     Args:
         residuals: Function that returns the residuals for the values
@@ -103,6 +160,8 @@ def find_root(residuals: Callable[[Any], Any], step: Callable[[Any], tuple[Any, 
     Returns:
         Values returned by the last call of step
     """
+    if is_torch(namespace):
+        return _find_root_torch(step, x, max_iterations)
     if not is_jax(namespace):
         return iterate(step, x, max_iterations, namespace)
 
@@ -154,3 +213,44 @@ def _iterate_jax(step: Callable[[Any], tuple[Any, Any]], x: Any, max_iterations:
         x, converged = step(x)
         done = bool(converged)
     return x
+
+
+def _iterate_torch(step: Callable[[Any], tuple[Any, Any]], x: Any, max_iterations: int) -> Any:
+    """Variant of iterate for PyTorch
+
+    The iteration stops early if it is converged. Under torch.compile and
+    torch.func.vmap the control flow can not depend on values, therefore
+    step is called a fixed number of times (max_iterations). An iteration step
+    must therefore not change converged values.
+    """
+    import torch
+
+    fixed_iterations = torch.compiler.is_compiling()
+    for i in range(max_iterations):
+        x, converged = step(x)
+        if fixed_iterations:
+            continue
+        try:
+            done = bool(converged)
+        except RuntimeError:
+            # Data-dependent control flow is not supported by torch.func.vmap
+            fixed_iterations = True
+            continue
+        if done:
+            break
+    return x
+
+
+def _find_root_torch(step: Callable[[Any], tuple[Any, Any]], x: Any, max_iterations: int) -> Any:
+    """Variant of find_root for PyTorch
+
+    The root is found without tracking derivatives. A subsequent Newton step
+    starting from the root has the root as value, its derivatives with respect
+    to all parameters of step (but not x) are the derivatives of the root given
+    by the implicit function theorem: -J^-1 * dF/dparameters.
+    """
+    import torch
+
+    with torch.no_grad():
+        root = _iterate_torch(step, x.detach(), max_iterations).detach()
+    return step(root)[0]
