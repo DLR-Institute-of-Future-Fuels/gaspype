@@ -120,7 +120,7 @@ def activity(f: fluid | elements, t: float | FloatArray, p: float | FloatArray,
     w = np.where(present, np.sqrt(x), 0.0)
     m = species_elements * w[..., None]  # (..., n_species, n_elements)
     rtol = max(1e-10, 1e3 * float(np.finfo(x.dtype).eps))
-    m_pinv = np.linalg.pinv(m, rtol)  # (..., n_elements, n_species)
+    m_pinv = np.linalg.pinv(m, rtol=rtol)  # (..., n_elements, n_species)
     el_potential = (m_pinv @ (mu_rt * w)[..., None])[..., 0]
 
     formula = fs._asarray([float(composition.get(el, 0)) for el in fs.elements])
